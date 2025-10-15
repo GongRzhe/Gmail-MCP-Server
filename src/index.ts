@@ -199,8 +199,9 @@ const SendEmailSchema = z.object({
     mimeType: z.enum(['text/plain', 'text/html', 'multipart/alternative']).optional().default('text/plain').describe("Email content type"),
     cc: z.array(z.string()).optional().describe("List of CC recipients"),
     bcc: z.array(z.string()).optional().describe("List of BCC recipients"),
-    threadId: z.string().optional().describe("Thread ID to reply to"),
-    inReplyTo: z.string().optional().describe("Message ID being replied to"),
+    threadId: z.string().optional().describe("Thread ID to reply to. REQUIRED when using inReplyTo for automatic References chain building (proper email threading)"),
+    inReplyTo: z.string().optional().describe("Message ID being replied to. Must be used with threadId for proper threading"),
+    references: z.string().optional().describe("Full References header chain (auto-built from threadId when replying). Manual override only if needed. Format: '<msg1@example.com> <msg2@example.com>'"),
     attachments: z.array(z.string()).optional().describe("List of file paths to attach to the email"),
 });
 
@@ -601,6 +602,31 @@ async function main() {
                 case "send_email":
                 case "draft_email": {
                     const validatedArgs = SendEmailSchema.parse(args);
+                    
+                    if (validatedArgs.inReplyTo && !validatedArgs.references && validatedArgs.threadId) {
+                        try {
+                            const thread = await gmail.users.threads.get({
+                                userId: 'me',
+                                id: validatedArgs.threadId,
+                                format: 'full'
+                            });
+                            
+                            const messageIds = thread.data.messages
+                                ?.map(msg => {
+                                    const headers = msg.payload?.headers || [];
+                                    return headers.find(h => h.name?.toLowerCase() === 'message-id')?.value;
+                                })
+                                .filter(Boolean)
+                                .map(id => id && (id.includes('<') ? id : `<${id}>`));
+                            
+                            if (messageIds && messageIds.length > 0) {
+                                validatedArgs.references = messageIds.join(' ');
+                            }
+                        } catch (error) {
+                            console.warn('Could not auto-build references chain:', error);
+                        }
+                    }
+                    
                     const action = name === "send_email" ? "send" : "draft";
                     return await handleEmailAction(action, validatedArgs);
                 }
@@ -618,6 +644,8 @@ async function main() {
                     const from = headers.find(h => h.name?.toLowerCase() === 'from')?.value || '';
                     const to = headers.find(h => h.name?.toLowerCase() === 'to')?.value || '';
                     const date = headers.find(h => h.name?.toLowerCase() === 'date')?.value || '';
+                    const messageId = headers.find(h => h.name?.toLowerCase() === 'message-id')?.value || '';
+                    const references = headers.find(h => h.name?.toLowerCase() === 'references')?.value || '';
                     const threadId = response.data.threadId || '';
 
                     // Extract email content using the recursive function
@@ -664,7 +692,7 @@ async function main() {
                         content: [
                             {
                                 type: "text",
-                                text: `Thread ID: ${threadId}\nSubject: ${subject}\nFrom: ${from}\nTo: ${to}\nDate: ${date}\n\n${contentTypeNote}${body}${attachmentInfo}`,
+                                text: `Thread ID: ${threadId}\nMessage-ID: ${messageId}\nReferences: ${references}\nSubject: ${subject}\nFrom: ${from}\nTo: ${to}\nDate: ${date}\n\n${contentTypeNote}${body}${attachmentInfo}`,
                             },
                         ],
                     };
