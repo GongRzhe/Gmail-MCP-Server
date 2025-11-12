@@ -106,7 +106,13 @@ npx -y @smithery/cli install @gongrzhe/server-gmail-autoauth-mcp --client claude
 
 If you prefer using Docker:
 
-1. Authentication:
+1. Build the Docker image:
+```bash
+cd /path/to/Gmail-MCP-Server
+docker build -t mcp/gmail .
+```
+
+2. Run authentication:
 ```bash
 docker run -i --rm \
   --mount type=bind,source=/path/to/gcp-oauth.keys.json,target=/gcp-oauth.keys.json \
@@ -117,7 +123,14 @@ docker run -i --rm \
   mcp/gmail auth
 ```
 
-2. Usage:
+This will open your browser for Google authentication and save credentials to the `mcp-gmail` Docker volume.
+
+3. Configure Claude Code MCP settings:
+
+**IMPORTANT**: The OAuth keys file must be mounted during normal operation, not just during authentication.
+
+Add this to your Claude Code configuration file (e.g., `~/.claude.json` under the project's `mcpServers` section):
+
 ```json
 {
   "mcpServers": {
@@ -127,8 +140,12 @@ docker run -i --rm \
         "run",
         "-i",
         "--rm",
+        "--mount",
+        "type=bind,source=/path/to/gcp-oauth.keys.json,target=/gcp-oauth.keys.json",
         "-v",
         "mcp-gmail:/gmail-server",
+        "-e",
+        "GMAIL_OAUTH_PATH=/gcp-oauth.keys.json",
         "-e",
         "GMAIL_CREDENTIALS_PATH=/gmail-server/credentials.json",
         "mcp/gmail"
@@ -137,6 +154,10 @@ docker run -i --rm \
   }
 }
 ```
+
+**Note**: Replace `/path/to/gcp-oauth.keys.json` with the absolute path to your OAuth keys file.
+
+4. Restart Claude Code to load the Gmail MCP server.
 
 ### Cloud Server Authentication
 
