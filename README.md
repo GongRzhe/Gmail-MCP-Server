@@ -54,6 +54,8 @@ npx -y @smithery/cli install @gongrzhe/server-gmail-autoauth-mcp --client claude
       - For Web application, add `http://localhost:3000/oauth2callback` to the authorized redirect URIs
       - Download the JSON file of your client's OAuth keys
       - Rename the key file to `gcp-oauth.keys.json`
+      - Go to https://console.cloud.google.com/auth/audience
+      - Add Test Users
 
 2. Run Authentication:
 
