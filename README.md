@@ -102,6 +102,45 @@ npx -y @smithery/cli install @gongrzhe/server-gmail-autoauth-mcp --client claude
 }
 ```
 
+4. Configure in OpenAI Codex CLI:
+
+You can add the server using the Codex CLI:
+
+```bash
+codex mcp add gmail -- npx -y @gongrzhe/server-gmail-autoauth-mcp
+```
+
+Or edit `~/.codex/config.toml` directly:
+
+```toml
+[mcp_servers.gmail]
+command = "npx"
+args = ["-y", "@gongrzhe/server-gmail-autoauth-mcp"]
+```
+
+Optional: set custom credential locations (if you don't want to use `~/.gmail-mcp/`):
+
+```bash
+codex mcp add gmail \
+  --env GMAIL_OAUTH_PATH=/absolute/path/to/gcp-oauth.keys.json \
+  --env GMAIL_CREDENTIALS_PATH=/absolute/path/to/credentials.json \
+  -- npx -y @gongrzhe/server-gmail-autoauth-mcp
+```
+
+If you are running from source, build first and point Codex at the local entrypoint:
+
+```bash
+npm install
+npm run build
+```
+
+```toml
+[mcp_servers.gmail]
+command = "node"
+args = ["dist/index.js"]
+cwd = "/absolute/path/to/Gmail-MCP-Server"
+```
+
 ### Docker Support
 
 If you prefer using Docker:
