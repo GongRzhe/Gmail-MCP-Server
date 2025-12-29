@@ -347,96 +347,191 @@ async function main() {
                 name: "send_email",
                 description: "Sends a new email",
                 inputSchema: zodToJsonSchema(SendEmailSchema),
+                annotations: {
+                    title: "Send Email",
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "draft_email",
                 description: "Draft a new email",
                 inputSchema: zodToJsonSchema(SendEmailSchema),
+                annotations: {
+                    title: "Draft Email",
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "read_email",
                 description: "Retrieves the content of a specific email",
                 inputSchema: zodToJsonSchema(ReadEmailSchema),
+                annotations: {
+                    title: "Read Email",
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "search_emails",
                 description: "Searches for emails using Gmail search syntax",
                 inputSchema: zodToJsonSchema(SearchEmailsSchema),
+                annotations: {
+                    title: "Search Emails",
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "modify_email",
                 description: "Modifies email labels (move to different folders)",
                 inputSchema: zodToJsonSchema(ModifyEmailSchema),
+                annotations: {
+                    title: "Modify Email",
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "delete_email",
                 description: "Permanently deletes an email",
                 inputSchema: zodToJsonSchema(DeleteEmailSchema),
+                annotations: {
+                    title: "Delete Email",
+                    readOnlyHint: false,
+                    destructiveHint: true,
+                },
             },
             {
                 name: "list_email_labels",
                 description: "Retrieves all available Gmail labels",
                 inputSchema: zodToJsonSchema(ListEmailLabelsSchema),
+                annotations: {
+                    title: "List Email Labels",
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "batch_modify_emails",
                 description: "Modifies labels for multiple emails in batches",
                 inputSchema: zodToJsonSchema(BatchModifyEmailsSchema),
+                annotations: {
+                    title: "Batch Modify Emails",
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "batch_delete_emails",
                 description: "Permanently deletes multiple emails in batches",
                 inputSchema: zodToJsonSchema(BatchDeleteEmailsSchema),
+                annotations: {
+                    title: "Batch Delete Emails",
+                    readOnlyHint: false,
+                    destructiveHint: true,
+                },
             },
             {
                 name: "create_label",
                 description: "Creates a new Gmail label",
                 inputSchema: zodToJsonSchema(CreateLabelSchema),
+                annotations: {
+                    title: "Create Label",
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "update_label",
                 description: "Updates an existing Gmail label",
                 inputSchema: zodToJsonSchema(UpdateLabelSchema),
+                annotations: {
+                    title: "Update Label",
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "delete_label",
                 description: "Deletes a Gmail label",
                 inputSchema: zodToJsonSchema(DeleteLabelSchema),
+                annotations: {
+                    title: "Delete Label",
+                    readOnlyHint: false,
+                    destructiveHint: true,
+                },
             },
             {
                 name: "get_or_create_label",
                 description: "Gets an existing label by name or creates it if it doesn't exist",
                 inputSchema: zodToJsonSchema(GetOrCreateLabelSchema),
+                annotations: {
+                    title: "Get or Create Label",
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "create_filter",
                 description: "Creates a new Gmail filter with custom criteria and actions",
                 inputSchema: zodToJsonSchema(CreateFilterSchema),
+                annotations: {
+                    title: "Create Filter",
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "list_filters",
                 description: "Retrieves all Gmail filters",
                 inputSchema: zodToJsonSchema(ListFiltersSchema),
+                annotations: {
+                    title: "List Filters",
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "get_filter",
                 description: "Gets details of a specific Gmail filter",
                 inputSchema: zodToJsonSchema(GetFilterSchema),
+                annotations: {
+                    title: "Get Filter",
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "delete_filter",
                 description: "Deletes a Gmail filter",
                 inputSchema: zodToJsonSchema(DeleteFilterSchema),
+                annotations: {
+                    title: "Delete Filter",
+                    readOnlyHint: false,
+                    destructiveHint: true,
+                },
             },
             {
                 name: "create_filter_from_template",
                 description: "Creates a filter using a pre-defined template for common scenarios",
                 inputSchema: zodToJsonSchema(CreateFilterFromTemplateSchema),
+                annotations: {
+                    title: "Create Filter from Template",
+                    readOnlyHint: false,
+                    destructiveHint: false,
+                },
             },
             {
                 name: "download_attachment",
                 description: "Downloads an email attachment to a specified location",
                 inputSchema: zodToJsonSchema(DownloadAttachmentSchema),
+                annotations: {
+                    title: "Download Attachment",
+                    readOnlyHint: true,
+                    destructiveHint: false,
+                },
             },
         ],
     }))
