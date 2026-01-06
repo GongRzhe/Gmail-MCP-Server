@@ -19,13 +19,9 @@ import os from 'os';
 import {createEmailMessage, createEmailWithNodemailer} from "./utl.js";
 import { createLabel, updateLabel, deleteLabel, listLabels, findLabelByName, getOrCreateLabel, GmailLabel } from "./label-manager.js";
 import { createFilter, listFilters, getFilter, deleteFilter, filterTemplates, GmailFilterCriteria, GmailFilterAction } from "./filter-manager.js";
+import { AccountManager, AccountNotFoundError, NoAccountsConfiguredError, CannotRemoveLastAccountError, CONFIG_DIR, OAUTH_PATH } from "./account-manager.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-// Configuration paths
-const CONFIG_DIR = path.join(os.homedir(), '.gmail-mcp');
-const OAUTH_PATH = process.env.GMAIL_OAUTH_PATH || path.join(CONFIG_DIR, 'gcp-oauth.keys.json');
-const CREDENTIALS_PATH = process.env.GMAIL_CREDENTIALS_PATH || path.join(CONFIG_DIR, 'credentials.json');
 
 // Type definitions for Gmail API responses
 interface GmailMessagePart {
@@ -56,7 +52,10 @@ interface EmailContent {
     html: string;
 }
 
-// OAuth2 configuration
+// Account manager for multi-account support
+let accountManager: AccountManager;
+
+// OAuth2 client for authentication flow only
 let oauth2Client: OAuth2Client;
 
 /**
@@ -93,29 +92,84 @@ function extractEmailContent(messagePart: GmailMessagePart): EmailContent {
     return { text: textContent, html: htmlContent };
 }
 
-async function loadCredentials() {
+// Track the OAuth keys path used during auth (for saving to per-account)
+let authOAuthKeysPath: string | null = null;
+
+/**
+ * Parse auth command arguments
+ * Supports: auth [callback_url] [--keys /path/to/keys.json]
+ */
+function parseAuthArgs(): { callbackUrl: string; keysPath: string | null } {
+    const args = process.argv.slice(3); // Skip 'node', 'index.js', 'auth'
+    let callbackUrl = 'http://localhost:3000/oauth2callback';
+    let keysPath: string | null = null;
+
+    for (let i = 0; i < args.length; i++) {
+        if (args[i] === '--keys' && args[i + 1]) {
+            keysPath = args[i + 1];
+            i++; // Skip the path argument
+        } else if (!args[i].startsWith('--')) {
+            // Assume it's the callback URL if it's not a flag
+            callbackUrl = args[i];
+        }
+    }
+
+    return { callbackUrl, keysPath };
+}
+
+/**
+ * Load OAuth keys for authentication flow
+ * This is only used during `npm run auth` to add new accounts
+ */
+async function loadOAuthKeysForAuth(): Promise<void> {
     try {
         // Create config directory if it doesn't exist
-        if (!process.env.GMAIL_OAUTH_PATH && !CREDENTIALS_PATH &&!fs.existsSync(CONFIG_DIR)) {
+        if (!fs.existsSync(CONFIG_DIR)) {
             fs.mkdirSync(CONFIG_DIR, { recursive: true });
         }
 
-        // Check for OAuth keys in current directory first, then in config directory
-        const localOAuthPath = path.join(process.cwd(), 'gcp-oauth.keys.json');
-        let oauthPath = OAUTH_PATH;
+        const { callbackUrl, keysPath } = parseAuthArgs();
 
-        if (fs.existsSync(localOAuthPath)) {
-            // If found in current directory, copy to config directory
-            fs.copyFileSync(localOAuthPath, OAUTH_PATH);
-            console.log('OAuth keys found in current directory, copied to global config.');
+        // Priority for OAuth keys:
+        // 1. --keys argument (per-account OAuth app)
+        // 2. Local gcp-oauth.keys.json in current directory
+        // 3. Global ~/.gmail-mcp/gcp-oauth.keys.json
+
+        let oauthKeysSource: string | null = null;
+
+        if (keysPath) {
+            // Use explicitly provided keys file
+            if (!fs.existsSync(keysPath)) {
+                console.error(`Error: OAuth keys file not found at ${keysPath}`);
+                process.exit(1);
+            }
+            oauthKeysSource = keysPath;
+            authOAuthKeysPath = keysPath; // Save for later per-account storage
+            console.log(`Using OAuth keys from: ${keysPath}`);
+        } else {
+            // Check for OAuth keys in current directory first
+            const localOAuthPath = path.join(process.cwd(), 'gcp-oauth.keys.json');
+
+            if (fs.existsSync(localOAuthPath)) {
+                // If found in current directory, copy to config directory
+                fs.copyFileSync(localOAuthPath, OAUTH_PATH);
+                console.log('OAuth keys found in current directory, copied to global config.');
+                oauthKeysSource = OAUTH_PATH;
+            } else if (fs.existsSync(OAUTH_PATH)) {
+                oauthKeysSource = OAUTH_PATH;
+            }
         }
 
-        if (!fs.existsSync(OAUTH_PATH)) {
-            console.error('Error: OAuth keys file not found. Please place gcp-oauth.keys.json in current directory or', CONFIG_DIR);
+        if (!oauthKeysSource) {
+            console.error('Error: OAuth keys file not found.');
+            console.error('Options:');
+            console.error('  1. Use --keys /path/to/oauth-keys.json for per-account OAuth app');
+            console.error('  2. Place gcp-oauth.keys.json in current directory');
+            console.error(`  3. Place gcp-oauth.keys.json in ${CONFIG_DIR}`);
             process.exit(1);
         }
 
-        const keysContent = JSON.parse(fs.readFileSync(OAUTH_PATH, 'utf8'));
+        const keysContent = JSON.parse(fs.readFileSync(oauthKeysSource, 'utf8'));
         const keys = keysContent.installed || keysContent.web;
 
         if (!keys) {
@@ -123,27 +177,21 @@ async function loadCredentials() {
             process.exit(1);
         }
 
-        const callback = process.argv[2] === 'auth' && process.argv[3] 
-        ? process.argv[3] 
-        : "http://localhost:3000/oauth2callback";
-
         oauth2Client = new OAuth2Client(
             keys.client_id,
             keys.client_secret,
-            callback
+            callbackUrl
         );
-
-        if (fs.existsSync(CREDENTIALS_PATH)) {
-            const credentials = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, 'utf8'));
-            oauth2Client.setCredentials(credentials);
-        }
     } catch (error) {
-        console.error('Error loading credentials:', error);
+        console.error('Error loading OAuth keys:', error);
         process.exit(1);
     }
 }
 
 async function authenticate() {
+    // Initialize account manager first for registration
+    accountManager = await AccountManager.initialize();
+
     const server = http.createServer();
     server.listen(3000);
 
@@ -154,6 +202,7 @@ async function authenticate() {
                 'https://www.googleapis.com/auth/gmail.modify',
                 'https://www.googleapis.com/auth/gmail.settings.basic'
             ],
+            prompt: 'consent', // Force consent screen to get refresh token
         });
 
         console.log('Please visit this URL to authenticate:', authUrl);
@@ -175,11 +224,37 @@ async function authenticate() {
             try {
                 const { tokens } = await oauth2Client.getToken(code);
                 oauth2Client.setCredentials(tokens);
-                fs.writeFileSync(CREDENTIALS_PATH, JSON.stringify(tokens));
+
+                // Fetch user email to identify the account
+                const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
+                const profile = await gmail.users.getProfile({ userId: 'me' });
+                const email = profile.data.emailAddress;
+
+                if (!email) {
+                    throw new Error('Could not retrieve email address from Google profile');
+                }
+
+                // Register account with AccountManager
+                await accountManager.registerAccount(email, tokens);
+
+                // If using per-account OAuth keys (--keys flag), save them to the account directory
+                if (authOAuthKeysPath) {
+                    await accountManager.saveOAuthKeysForAccount(email, authOAuthKeysPath);
+                    console.log(`OAuth keys saved to account directory for ${email}`);
+                }
 
                 res.writeHead(200);
-                res.end('Authentication successful! You can close this window.');
+                res.end(`Authentication successful for ${email}! You can close this window.`);
                 server.close();
+
+                console.log(`\nAccount ${email} added successfully.`);
+                if (accountManager.getAccountCount() === 1) {
+                    console.log('This account has been set as the default.');
+                }
+                if (authOAuthKeysPath) {
+                    console.log('Per-account OAuth keys have been configured.');
+                }
+
                 resolve();
             } catch (error) {
                 res.writeHead(500);
@@ -317,19 +392,34 @@ const DownloadAttachmentSchema = z.object({
     savePath: z.string().optional().describe("Directory path to save the attachment (defaults to current directory)"),
 });
 
+// Account management schemas
+const ListAccountsSchema = z.object({}).describe("Lists all configured Gmail accounts");
+
+const SwitchAccountSchema = z.object({
+    email: z.string().describe("Email address of the account to switch to")
+}).describe("Switches to a different Gmail account for subsequent operations");
+
+const RemoveAccountSchema = z.object({
+    email: z.string().describe("Email address of the account to remove")
+}).describe("Removes a Gmail account from the configuration");
+
+const SetDefaultAccountSchema = z.object({
+    email: z.string().describe("Email address to set as the default account")
+}).describe("Sets the default Gmail account used on startup");
+
 
 // Main function
 async function main() {
-    await loadCredentials();
-
+    // Handle auth command separately
     if (process.argv[2] === 'auth') {
+        await loadOAuthKeysForAuth();
         await authenticate();
         console.log('Authentication completed successfully');
         process.exit(0);
     }
 
-    // Initialize Gmail API
-    const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
+    // Initialize account manager for normal operation
+    accountManager = await AccountManager.initialize();
 
     // Server implementation
     const server = new Server({
@@ -438,6 +528,26 @@ async function main() {
                 description: "Downloads an email attachment to a specified location",
                 inputSchema: zodToJsonSchema(DownloadAttachmentSchema),
             },
+            {
+                name: "list_accounts",
+                description: "Lists all configured Gmail accounts with their status",
+                inputSchema: zodToJsonSchema(ListAccountsSchema),
+            },
+            {
+                name: "switch_account",
+                description: "Switches to a different Gmail account for subsequent operations",
+                inputSchema: zodToJsonSchema(SwitchAccountSchema),
+            },
+            {
+                name: "remove_account",
+                description: "Removes a Gmail account from the configuration",
+                inputSchema: zodToJsonSchema(RemoveAccountSchema),
+            },
+            {
+                name: "set_default_account",
+                description: "Sets the default Gmail account used on startup",
+                inputSchema: zodToJsonSchema(SetDefaultAccountSchema),
+            },
         ],
     }))
 
@@ -446,13 +556,14 @@ async function main() {
 
         async function handleEmailAction(action: "send" | "draft", validatedArgs: any) {
             let message: string;
-            
+            const { gmail } = await accountManager.getClient();
+
             try {
                 // Check if we have attachments
                 if (validatedArgs.attachments && validatedArgs.attachments.length > 0) {
                     // Use Nodemailer to create properly formatted RFC822 message
                     message = await createEmailWithNodemailer(validatedArgs);
-                    
+
                     if (action === "send") {
                         const encodedMessage = Buffer.from(message).toString('base64')
                             .replace(/\+/g, '-')
@@ -466,7 +577,7 @@ async function main() {
                                 ...(validatedArgs.threadId && { threadId: validatedArgs.threadId })
                             }
                         });
-                        
+
                         return {
                             content: [
                                 {
@@ -481,12 +592,12 @@ async function main() {
                             .replace(/\+/g, '-')
                             .replace(/\//g, '_')
                             .replace(/=+$/, '');
-                        
+
                         const messageRequest = {
                             raw: encodedMessage,
                             ...(validatedArgs.threadId && { threadId: validatedArgs.threadId })
                         };
-                        
+
                         const response = await gmail.users.drafts.create({
                             userId: 'me',
                             requestBody: {
@@ -607,6 +718,7 @@ async function main() {
 
                 case "read_email": {
                     const validatedArgs = ReadEmailSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const response = await gmail.users.messages.get({
                         userId: 'me',
                         id: validatedArgs.messageId,
@@ -672,6 +784,7 @@ async function main() {
 
                 case "search_emails": {
                     const validatedArgs = SearchEmailsSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const response = await gmail.users.messages.list({
                         userId: 'me',
                         q: validatedArgs.query,
@@ -712,22 +825,23 @@ async function main() {
                 // Updated implementation for the modify_email handler
                 case "modify_email": {
                     const validatedArgs = ModifyEmailSchema.parse(args);
-                    
+                    const { gmail } = await accountManager.getClient();
+
                     // Prepare request body
                     const requestBody: any = {};
-                    
+
                     if (validatedArgs.labelIds) {
                         requestBody.addLabelIds = validatedArgs.labelIds;
                     }
-                    
+
                     if (validatedArgs.addLabelIds) {
                         requestBody.addLabelIds = validatedArgs.addLabelIds;
                     }
-                    
+
                     if (validatedArgs.removeLabelIds) {
                         requestBody.removeLabelIds = validatedArgs.removeLabelIds;
                     }
-                    
+
                     await gmail.users.messages.modify({
                         userId: 'me',
                         id: validatedArgs.messageId,
@@ -746,6 +860,7 @@ async function main() {
 
                 case "delete_email": {
                     const validatedArgs = DeleteEmailSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     await gmail.users.messages.delete({
                         userId: 'me',
                         id: validatedArgs.messageId,
@@ -762,6 +877,7 @@ async function main() {
                 }
 
                 case "list_email_labels": {
+                    const { gmail } = await accountManager.getClient();
                     const labelResults = await listLabels(gmail);
                     const systemLabels = labelResults.system;
                     const userLabels = labelResults.user;
@@ -782,16 +898,17 @@ async function main() {
 
                 case "batch_modify_emails": {
                     const validatedArgs = BatchModifyEmailsSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const messageIds = validatedArgs.messageIds;
                     const batchSize = validatedArgs.batchSize || 50;
-                    
+
                     // Prepare request body
                     const requestBody: any = {};
-                    
+
                     if (validatedArgs.addLabelIds) {
                         requestBody.addLabelIds = validatedArgs.addLabelIds;
                     }
-                    
+
                     if (validatedArgs.removeLabelIds) {
                         requestBody.removeLabelIds = validatedArgs.removeLabelIds;
                     }
@@ -840,6 +957,7 @@ async function main() {
 
                 case "batch_delete_emails": {
                     const validatedArgs = BatchDeleteEmailsSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const messageIds = validatedArgs.messageIds;
                     const batchSize = validatedArgs.batchSize || 50;
 
@@ -887,6 +1005,7 @@ async function main() {
                 // New label management handlers
                 case "create_label": {
                     const validatedArgs = CreateLabelSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const result = await createLabel(gmail, validatedArgs.name, {
                         messageListVisibility: validatedArgs.messageListVisibility,
                         labelListVisibility: validatedArgs.labelListVisibility,
@@ -904,13 +1023,14 @@ async function main() {
 
                 case "update_label": {
                     const validatedArgs = UpdateLabelSchema.parse(args);
-                    
+                    const { gmail } = await accountManager.getClient();
+
                     // Prepare request body with only the fields that were provided
                     const updates: any = {};
                     if (validatedArgs.name) updates.name = validatedArgs.name;
                     if (validatedArgs.messageListVisibility) updates.messageListVisibility = validatedArgs.messageListVisibility;
                     if (validatedArgs.labelListVisibility) updates.labelListVisibility = validatedArgs.labelListVisibility;
-                    
+
                     const result = await updateLabel(gmail, validatedArgs.id, updates);
 
                     return {
@@ -925,6 +1045,7 @@ async function main() {
 
                 case "delete_label": {
                     const validatedArgs = DeleteLabelSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const result = await deleteLabel(gmail, validatedArgs.id);
 
                     return {
@@ -939,6 +1060,7 @@ async function main() {
 
                 case "get_or_create_label": {
                     const validatedArgs = GetOrCreateLabelSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const result = await getOrCreateLabel(gmail, validatedArgs.name, {
                         messageListVisibility: validatedArgs.messageListVisibility,
                         labelListVisibility: validatedArgs.labelListVisibility,
@@ -960,6 +1082,7 @@ async function main() {
                 // Filter management handlers
                 case "create_filter": {
                     const validatedArgs = CreateFilterSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const result = await createFilter(gmail, validatedArgs.criteria, validatedArgs.action);
 
                     // Format criteria for display
@@ -985,6 +1108,7 @@ async function main() {
                 }
 
                 case "list_filters": {
+                    const { gmail } = await accountManager.getClient();
                     const result = await listFilters(gmail);
                     const filters = result.filters;
 
@@ -1025,6 +1149,7 @@ async function main() {
 
                 case "get_filter": {
                     const validatedArgs = GetFilterSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const result = await getFilter(gmail, validatedArgs.filterId);
 
                     const criteriaText = Object.entries(result.criteria || {})
@@ -1049,6 +1174,7 @@ async function main() {
 
                 case "delete_filter": {
                     const validatedArgs = DeleteFilterSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const result = await deleteFilter(gmail, validatedArgs.filterId);
 
                     return {
@@ -1063,11 +1189,12 @@ async function main() {
 
                 case "create_filter_from_template": {
                     const validatedArgs = CreateFilterFromTemplateSchema.parse(args);
+                    const { gmail } = await accountManager.getClient();
                     const template = validatedArgs.template;
                     const params = validatedArgs.parameters;
 
                     let filterConfig;
-                    
+
                     switch (template) {
                         case 'fromSender':
                             if (!params.senderEmail) throw new Error("senderEmail is required for fromSender template");
@@ -1109,7 +1236,8 @@ async function main() {
                 }
                 case "download_attachment": {
                     const validatedArgs = DownloadAttachmentSchema.parse(args);
-                    
+                    const { gmail } = await accountManager.getClient();
+
                     try {
                         // Get the attachment data from Gmail API
                         const attachmentResponse = await gmail.users.messages.attachments.get({
@@ -1181,6 +1309,137 @@ async function main() {
                                 },
                             ],
                         };
+                    }
+                }
+
+                // Account management handlers
+                case "list_accounts": {
+                    const accounts = accountManager.listAccounts();
+
+                    if (accounts.length === 0) {
+                        return {
+                            content: [
+                                {
+                                    type: "text",
+                                    text: "No accounts configured. Run `npm run auth` to add an account.",
+                                },
+                            ],
+                        };
+                    }
+
+                    const accountsText = accounts.map(acc => {
+                        const flags = [];
+                        if (acc.isActive) flags.push('ACTIVE');
+                        if (acc.isDefault) flags.push('DEFAULT');
+                        const flagsStr = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
+                        return `Email: ${acc.email}${flagsStr}\n  Name: ${acc.name || '(not set)'}\n  Added: ${acc.addedAt}\n  Last used: ${acc.lastUsed}`;
+                    }).join('\n\n');
+
+                    return {
+                        content: [
+                            {
+                                type: "text",
+                                text: `Found ${accounts.length} account(s):\n\n${accountsText}`,
+                            },
+                        ],
+                    };
+                }
+
+                case "switch_account": {
+                    const validatedArgs = SwitchAccountSchema.parse(args);
+
+                    try {
+                        const client = await accountManager.switchAccount(validatedArgs.email);
+                        return {
+                            content: [
+                                {
+                                    type: "text",
+                                    text: `Switched to account: ${client.email}\nAll subsequent operations will use this account.`,
+                                },
+                            ],
+                        };
+                    } catch (error: any) {
+                        if (error instanceof AccountNotFoundError) {
+                            const accounts = accountManager.listAccounts();
+                            const availableEmails = accounts.map(a => a.email).join(', ');
+                            return {
+                                content: [
+                                    {
+                                        type: "text",
+                                        text: `Account '${validatedArgs.email}' not found.\nAvailable accounts: ${availableEmails || 'none'}`,
+                                    },
+                                ],
+                            };
+                        }
+                        throw error;
+                    }
+                }
+
+                case "remove_account": {
+                    const validatedArgs = RemoveAccountSchema.parse(args);
+
+                    try {
+                        await accountManager.removeAccount(validatedArgs.email);
+                        return {
+                            content: [
+                                {
+                                    type: "text",
+                                    text: `Account '${validatedArgs.email}' removed successfully.`,
+                                },
+                            ],
+                        };
+                    } catch (error: any) {
+                        if (error instanceof AccountNotFoundError) {
+                            return {
+                                content: [
+                                    {
+                                        type: "text",
+                                        text: `Account '${validatedArgs.email}' not found.`,
+                                    },
+                                ],
+                            };
+                        }
+                        if (error instanceof CannotRemoveLastAccountError) {
+                            return {
+                                content: [
+                                    {
+                                        type: "text",
+                                        text: "Cannot remove the last account. At least one account must remain configured.",
+                                    },
+                                ],
+                            };
+                        }
+                        throw error;
+                    }
+                }
+
+                case "set_default_account": {
+                    const validatedArgs = SetDefaultAccountSchema.parse(args);
+
+                    try {
+                        await accountManager.setDefaultAccount(validatedArgs.email);
+                        return {
+                            content: [
+                                {
+                                    type: "text",
+                                    text: `Default account set to: ${validatedArgs.email}\nThis account will be used automatically on startup.`,
+                                },
+                            ],
+                        };
+                    } catch (error: any) {
+                        if (error instanceof AccountNotFoundError) {
+                            const accounts = accountManager.listAccounts();
+                            const availableEmails = accounts.map(a => a.email).join(', ');
+                            return {
+                                content: [
+                                    {
+                                        type: "text",
+                                        text: `Account '${validatedArgs.email}' not found.\nAvailable accounts: ${availableEmails || 'none'}`,
+                                    },
+                                ],
+                            };
+                        }
+                        throw error;
                     }
                 }
 
