@@ -28,5 +28,9 @@ Thumbs.db
 gcp-oauth.keys.json
 .calendar-mcp/
 credentials.json
-.calendar-server-credentials.json 
+.calendar-server-credentials.json
 .gcp-oauth.keys.json
+
+# Claude Code / Serena
+CLAUDE.md
+.serena/

@@ -23,10 +23,11 @@ A Model Context Protocol (MCP) server for Gmail integration in Claude Desktop wi
 - Move emails to different labels/folders
 - Delete emails
 - **Batch operations for efficiently processing multiple emails at once**
+- **Multi-account support** - manage multiple Gmail accounts without re-authenticating
 - Full integration with Gmail API
 - Simple OAuth2 authentication flow with auto browser launch
 - Support for both Desktop and Web application credentials
-- Global credential storage for convenience
+- Per-account credential storage with automatic migration
 
 ## Installation & Authentication
 
@@ -39,55 +40,72 @@ npx -y @smithery/cli install @gongrzhe/server-gmail-autoauth-mcp --client claude
 ```
 
 ### Installing Manually
-1. Create a Google Cloud Project and obtain credentials:
 
-   a. Create a Google Cloud Project:
-      - Go to [Google Cloud Console](https://console.cloud.google.com/)
-      - Create a new project or select an existing one
-      - Enable the Gmail API for your project
+#### Step 1: Create Google Cloud OAuth Credentials
 
-   b. Create OAuth 2.0 Credentials:
-      - Go to "APIs & Services" > "Credentials"
-      - Click "Create Credentials" > "OAuth client ID"
-      - Choose either "Desktop app" or "Web application" as application type
-      - Give it a name and click "Create"
-      - For Web application, add `http://localhost:3000/oauth2callback` to the authorized redirect URIs
-      - Download the JSON file of your client's OAuth keys
-      - Rename the key file to `gcp-oauth.keys.json`
+1. Go to [Google Cloud Console](https://console.cloud.google.com/)
+2. Create a new project or select an existing one
+3. Enable the Gmail API for your project
+4. Go to "APIs & Services" > "Credentials"
+5. Click "Create Credentials" > "OAuth client ID"
+6. Choose "Desktop app" as application type
+7. Download the JSON file and rename it to `gcp-oauth.keys.json`
 
-2. Run Authentication:
+#### Step 2: Authenticate Your Account(s)
 
-   You can authenticate in two ways:
+**Basic authentication (single OAuth app for all accounts):**
+```bash
+# Place OAuth keys in the global config directory
+mkdir -p ~/.gmail-mcp
+mv gcp-oauth.keys.json ~/.gmail-mcp/
 
-   a. Global Authentication (Recommended):
-   ```bash
-   # First time: Place gcp-oauth.keys.json in your home directory's .gmail-mcp folder
-   mkdir -p ~/.gmail-mcp
-   mv gcp-oauth.keys.json ~/.gmail-mcp/
+# Run authentication
+npx @gongrzhe/server-gmail-autoauth-mcp auth
+```
 
-   # Run authentication from anywhere
-   npx @gongrzhe/server-gmail-autoauth-mcp auth
-   ```
+**Per-account OAuth credentials (when accounts need different OAuth apps):**
+```bash
+# Auth with a specific OAuth app for this account
+npx @gongrzhe/server-gmail-autoauth-mcp auth --keys /path/to/account-specific-oauth.keys.json
+```
 
-   b. Local Authentication:
-   ```bash
-   # Place gcp-oauth.keys.json in your current directory
-   # The file will be automatically copied to global config
-   npx @gongrzhe/server-gmail-autoauth-mcp auth
-   ```
+The `--keys` flag associates the specified OAuth app with the authenticated account. Useful when different accounts require different Google Cloud projects or OAuth configurations.
 
-   The authentication process will:
-   - Look for `gcp-oauth.keys.json` in the current directory or `~/.gmail-mcp/`
-   - If found in current directory, copy it to `~/.gmail-mcp/`
-   - Open your default browser for Google authentication
-   - Save credentials as `~/.gmail-mcp/credentials.json`
+The authentication process will:
+- Open your default browser for Google authentication
+- Detect the authenticated email address automatically
+- Save credentials to `~/.gmail-mcp/accounts/<email>/credentials.json`
+- If `--keys` was used, save OAuth keys to `~/.gmail-mcp/accounts/<email>/oauth-keys.json`
+- Register the account in `~/.gmail-mcp/accounts.json`
 
-   > **Note**: 
-   > - After successful authentication, credentials are stored globally in `~/.gmail-mcp/` and can be used from any directory
-   > - Both Desktop app and Web application credentials are supported
-   > - For Web application credentials, make sure to add `http://localhost:3000/oauth2callback` to your authorized redirect URIs
+**Add more accounts:** Simply run the auth command again. Each account is stored separately.
 
-3. Configure in Claude Desktop:
+#### Step 3: Re-Authentication (When Needed)
+
+Re-authentication is required when:
+- OAuth tokens expire (typically after extended periods of inactivity)
+- You revoke access in your Google Account settings
+- The OAuth app configuration changes
+- You see `unauthorized_client` or `invalid_grant` errors
+
+**To re-authenticate an existing account:**
+```bash
+# Re-auth with the same OAuth app used originally
+npx @gongrzhe/server-gmail-autoauth-mcp auth
+
+# Or with a specific OAuth app
+npx @gongrzhe/server-gmail-autoauth-mcp auth --keys /path/to/oauth.keys.json
+```
+
+The auth flow will update the credentials for the account you sign into. Existing accounts are preserved.
+
+> **Notes:**
+> - Each account's credentials are stored separately and persist across sessions
+> - The first account added becomes the default active account
+> - Both Desktop app and Web application OAuth credentials are supported
+> - For Web application credentials, add `http://localhost:3000/oauth2callback` to authorized redirect URIs
+
+#### Step 4: Configure in Claude Desktop
 
 ```json
 {
@@ -178,6 +196,46 @@ npx @gongrzhe/server-gmail-autoauth-mcp auth https://gmail.gongrzhe.com/oauth2ca
    ```
 
 This approach allows authentication flows to work properly in environments where localhost isn't accessible, such as containerized applications or cloud servers.
+
+## Multi-Account Management
+
+The server supports managing multiple Gmail accounts with different OAuth apps. Switch between accounts seamlessly using MCP tools.
+
+### Credential Storage Structure
+
+```
+~/.gmail-mcp/
+├── gcp-oauth.keys.json           # Global/fallback OAuth app
+├── accounts.json                 # Account registry (active, default, metadata)
+└── accounts/
+    ├── personal@gmail.com/
+    │   ├── credentials.json      # OAuth tokens
+    │   └── oauth-keys.json       # External OAuth app (optional)
+    └── work@company.com/
+        ├── credentials.json      # OAuth tokens
+        └── oauth-keys.json       # Internal OAuth app (optional)
+```
+
+### Account Management Tools
+
+| Tool | Description |
+|------|-------------|
+| `list_accounts` | List all configured accounts with active/default status |
+| `switch_account` | Switch active account: `{"email": "work@gmail.com"}` |
+| `set_default_account` | Set startup default: `{"email": "personal@gmail.com"}` |
+| `remove_account` | Remove account and credentials: `{"email": "old@gmail.com"}` |
+
+### Adding Accounts
+
+```bash
+# Add account using global OAuth app
+npx @gongrzhe/server-gmail-autoauth-mcp auth
+
+# Add account with specific OAuth credentials
+npx @gongrzhe/server-gmail-autoauth-mcp auth --keys /path/to/oauth.keys.json
+```
+
+Each auth adds a new account without affecting existing ones. The first account becomes the default.
 
 ## Available Tools
 
@@ -700,24 +758,54 @@ The server includes efficient batch processing capabilities:
 
 ## Troubleshooting
 
-1. **OAuth Keys Not Found**
+### Authentication Issues
+
+1. **`unauthorized_client` Error**
+   - OAuth tokens have expired or been revoked
+   - **Fix:** Re-authenticate the account: `npx @gongrzhe/server-gmail-autoauth-mcp auth`
+   - If using per-account OAuth, use the same `--keys` flag as original auth
+
+2. **`org_internal` / "Access blocked" Error**
+   - The OAuth app is restricted and doesn't allow this account
+   - **Fix:** Use a different OAuth app for this account:
+     ```bash
+     npx @gongrzhe/server-gmail-autoauth-mcp auth --keys /path/to/other-oauth.keys.json
+     ```
+
+3. **`invalid_grant` Error**
+   - Refresh token has expired or been revoked
+   - **Fix:** Re-authenticate the affected account
+
+4. **OAuth Keys Not Found**
    - Make sure `gcp-oauth.keys.json` is in either your current directory or `~/.gmail-mcp/`
    - Check file permissions
 
-2. **Invalid Credentials Format**
+5. **Invalid Credentials Format**
    - Ensure your OAuth keys file contains either `web` or `installed` credentials
    - For web applications, verify the redirect URI is correctly configured
 
-3. **Port Already in Use**
+6. **Port Already in Use**
    - If port 3000 is already in use, please free it up before running authentication
    - You can find and stop the process using that port
 
-4. **Batch Operation Failures**
+### Multi-Account Issues
+
+1. **Wrong Account Being Used**
+   - Use `list_accounts` to see which account is active
+   - Use `switch_account` to change to the correct account
+
+2. **Account Shows But Doesn't Work**
+   - The OAuth tokens may be expired
+   - Re-authenticate that specific account (sign into the correct Google account during auth flow)
+
+### General Issues
+
+1. **Batch Operation Failures**
    - If batch operations fail, they automatically retry individual items
    - Check the detailed error messages for specific failures
    - Consider reducing the batch size if you encounter rate limiting
 
-5. **Attachment Issues**
+2. **Attachment Issues**
    - **File Not Found**: Ensure attachment file paths are correct and accessible
    - **Permission Errors**: Check that the server has read access to attachment files
    - **Size Limits**: Gmail has a 25MB attachment size limit per email
