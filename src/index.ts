@@ -143,26 +143,65 @@ async function loadCredentials() {
     }
 }
 
+async function findAvailablePort(startPort: number, maxAttempts: number = 10): Promise<number> {
+    for (let port = startPort; port < startPort + maxAttempts; port++) {
+        const available = await new Promise<boolean>((resolve) => {
+            const testServer = http.createServer();
+            testServer.once('error', () => resolve(false));
+            testServer.once('listening', () => {
+                testServer.close(() => resolve(true));
+            });
+            testServer.listen(port);
+        });
+        if (available) return port;
+    }
+    throw new Error(`No available port found between ${startPort} and ${startPort + maxAttempts - 1}`);
+}
+
 async function authenticate() {
+    const startPort = 3000;
+    const port = await findAvailablePort(startPort);
+
+    if (port !== startPort) {
+        console.log(`Port ${startPort} is in use, using port ${port} instead.`);
+        // Update the OAuth2 client with the new redirect URI
+        const keysContent = JSON.parse(fs.readFileSync(OAUTH_PATH, 'utf8'));
+        const keys = keysContent.installed || keysContent.web;
+        oauth2Client = new OAuth2Client(
+            keys.client_id,
+            keys.client_secret,
+            `http://localhost:${port}/oauth2callback`
+        );
+    }
+
     const server = http.createServer();
-    server.listen(3000);
 
     return new Promise<void>((resolve, reject) => {
-        const authUrl = oauth2Client.generateAuthUrl({
-            access_type: 'offline',
-            scope: [
-                'https://www.googleapis.com/auth/gmail.modify',
-                'https://www.googleapis.com/auth/gmail.settings.basic'
-            ],
+        server.on('error', (err: NodeJS.ErrnoException) => {
+            if (err.code === 'EADDRINUSE') {
+                reject(new Error(`Port ${port} is already in use. Please close the application using it and try again.`));
+            } else {
+                reject(err);
+            }
         });
 
-        console.log('Please visit this URL to authenticate:', authUrl);
-        open(authUrl);
+        server.listen(port, () => {
+            const authUrl = oauth2Client.generateAuthUrl({
+                access_type: 'offline',
+                scope: [
+                    'https://www.googleapis.com/auth/gmail.modify',
+                    'https://www.googleapis.com/auth/gmail.settings.basic'
+                ],
+            });
+
+            console.log('Please visit this URL to authenticate:', authUrl);
+            open(authUrl);
+        });
 
         server.on('request', async (req, res) => {
             if (!req.url?.startsWith('/oauth2callback')) return;
 
-            const url = new URL(req.url, 'http://localhost:3000');
+            const url = new URL(req.url, `http://localhost:${port}`);
             const code = url.searchParams.get('code');
 
             if (!code) {
