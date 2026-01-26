@@ -202,6 +202,7 @@ const SendEmailSchema = z.object({
     threadId: z.string().optional().describe("Thread ID to reply to"),
     inReplyTo: z.string().optional().describe("Message ID being replied to"),
     attachments: z.array(z.string()).optional().describe("List of file paths to attach to the email"),
+    from: z.string().optional().describe("Send from this email address (must be a verified send-as alias)"),
 });
 
 const ReadEmailSchema = z.object({
