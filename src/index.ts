@@ -347,6 +347,15 @@ const ForwardEmailSchema = z.object({
     additionalText: z.string().optional().describe("Optional text to add before the forwarded content"),
 });
 
+const ReplyEmailSchema = z.object({
+    messageId: z.string().describe("ID of the email message to reply to"),
+    body: z.string().describe("Your reply message text"),
+    to: z.array(z.string()).optional().describe("List of recipient email addresses (defaults to original sender)"),
+    cc: z.array(z.string()).optional().describe("List of CC recipients"),
+    bcc: z.array(z.string()).optional().describe("List of BCC recipients"),
+    replyAll: z.boolean().optional().describe("If true, replies to all original recipients (default: false)"),
+    draft: z.boolean().optional().describe("If true, creates a draft instead of sending (default: false)"),
+});
 
 // Main function
 async function main() {
@@ -386,12 +395,12 @@ async function main() {
         tools: [
             {
                 name: "send_email",
-                description: "Sends a new email",
+                description: "Sends a new email. IMPORTANT: Do NOT use markdown formatting in the body parameter - it will show up as raw text in emails. Use plain text only.",
                 inputSchema: zodToJsonSchema(SendEmailSchema),
             },
             {
                 name: "draft_email",
-                description: "Draft a new email",
+                description: "Draft a new email. IMPORTANT: Do NOT use markdown formatting in the body parameter - it will show up as raw text in emails. Use plain text only.",
                 inputSchema: zodToJsonSchema(SendEmailSchema),
             },
             {
@@ -481,8 +490,13 @@ async function main() {
             },
             {
                 name: "forward_email",
-                description: "Forwards an email to specified recipients with all attachments",
+                description: "Forwards an email to specified recipients with all attachments. IMPORTANT: Do NOT use markdown formatting in the additionalText parameter - it will show up as raw text in emails. Use plain text only.",
                 inputSchema: zodToJsonSchema(ForwardEmailSchema),
+            },
+            {
+                name: "reply_email",
+                description: "Replies to an email with the original message content included (supports both HTML and plain text). IMPORTANT: Do NOT use markdown formatting in the body parameter - it will show up as raw text in emails. Use plain text only.",
+                inputSchema: zodToJsonSchema(ReplyEmailSchema),
             },
         ],
     }))
@@ -1398,6 +1412,170 @@ async function main() {
                             },
                         ],
                     };
+                }
+
+                case "reply_email": {
+                    const validatedArgs = ReplyEmailSchema.parse(args);
+
+                    // Get the original email
+                    const originalMessage = await gmail.users.messages.get({
+                        userId: 'me',
+                        id: validatedArgs.messageId,
+                        format: 'full',
+                    });
+
+                    // Extract original email details
+                    const headers = originalMessage.data.payload?.headers || [];
+                    const getHeader = (name: string) => headers.find(h => h.name?.toLowerCase() === name.toLowerCase())?.value || '';
+
+                    const originalFrom = getHeader('From');
+                    const originalTo = getHeader('To');
+                    const originalCc = getHeader('Cc');
+                    const originalSubject = getHeader('Subject');
+                    const originalDate = getHeader('Date');
+                    const originalMessageId = getHeader('Message-ID');
+                    const threadId = originalMessage.data.threadId || '';
+
+                    // Extract original content
+                    const originalContent = extractEmailContent(originalMessage.data.payload as GmailMessagePart);
+
+                    // Determine recipients
+                    let toRecipients: string[];
+                    let ccRecipients: string[] = [];
+
+                    if (validatedArgs.to) {
+                        // User explicitly specified recipients
+                        toRecipients = validatedArgs.to;
+                    } else if (validatedArgs.replyAll) {
+                        // Reply All: include original sender and all recipients
+                        toRecipients = [originalFrom];
+                        // Parse original To and Cc to add them to cc list
+                        const parseEmailList = (emailStr: string): string[] => {
+                            if (!emailStr) return [];
+                            return emailStr.split(',').map(e => e.trim()).filter(e => e);
+                        };
+                        ccRecipients = [...parseEmailList(originalTo), ...parseEmailList(originalCc)];
+                    } else {
+                        // Simple reply: just to the original sender
+                        toRecipients = [originalFrom];
+                    }
+
+                    // Merge with user-specified cc/bcc
+                    if (validatedArgs.cc) {
+                        ccRecipients = [...ccRecipients, ...validatedArgs.cc];
+                    }
+                    const bccRecipients = validatedArgs.bcc || [];
+
+                    // Create the reply subject
+                    const replySubject = originalSubject.startsWith('Re:') || originalSubject.startsWith('RE:')
+                        ? originalSubject
+                        : `Re: ${originalSubject}`;
+
+                    // Build reply header with "On [date], [sender] wrote:"
+                    const textReplyHeader = `\n\nOn ${originalDate}, ${originalFrom} wrote:\n> `;
+                    const htmlReplyHeader = `<br><br><div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #ccc;">
+                        <p>On ${originalDate}, ${originalFrom} wrote:</p>
+                        <blockquote style="margin: 0 0 0 10px; padding-left: 10px; border-left: 2px solid #ccc;">`;
+
+                    // Construct text and HTML versions
+                    let textBody = validatedArgs.body;
+                    let htmlBody = validatedArgs.body.replace(/\n/g, '<br>');
+
+                    // Add original content with proper formatting
+                    if (originalContent.text) {
+                        // For plain text, add > prefix to each line
+                        const quotedText = originalContent.text.split('\n').map(line => `> ${line}`).join('\n');
+                        textBody += textReplyHeader + quotedText.substring(2); // Remove first "> "
+                    }
+
+                    if (originalContent.html) {
+                        htmlBody += htmlReplyHeader + originalContent.html + '</blockquote></div>';
+                    } else if (originalContent.text) {
+                        // Fallback: convert plain text to HTML
+                        const htmlFromText = originalContent.text.replace(/\n/g, '<br>');
+                        htmlBody += htmlReplyHeader + htmlFromText + '</blockquote></div>';
+                    }
+
+                    // Use nodemailer to create properly formatted MIME message
+                    const nodemailer = await import('nodemailer');
+                    const transporter = nodemailer.default.createTransport({
+                        streamTransport: true,
+                        newline: 'unix',
+                        buffer: true
+                    });
+
+                    const mailOptions = {
+                        from: 'me',
+                        to: toRecipients.join(', '),
+                        cc: ccRecipients.length > 0 ? ccRecipients.join(', ') : undefined,
+                        bcc: bccRecipients.length > 0 ? bccRecipients.join(', ') : undefined,
+                        subject: replySubject,
+                        text: textBody,
+                        html: htmlBody,
+                        inReplyTo: originalMessageId,
+                        references: originalMessageId,
+                    };
+
+                    const info = await transporter.sendMail(mailOptions);
+                    const rawMessage = info.message.toString();
+
+                    const encodedMessage = Buffer.from(rawMessage).toString('base64')
+                        .replace(/\+/g, '-')
+                        .replace(/\//g, '_')
+                        .replace(/=+$/, '');
+
+                    if (validatedArgs.draft) {
+                        // Create draft instead of sending
+                        const draftResponse = await gmail.users.drafts.create({
+                            userId: 'me',
+                            requestBody: {
+                                message: {
+                                    raw: encodedMessage,
+                                    threadId: threadId,
+                                },
+                            },
+                        });
+
+                        logOperation('Email reply draft created successfully', {
+                            draftId: draftResponse.data.id,
+                            messageId: draftResponse.data.message?.id,
+                            originalMessageId: validatedArgs.messageId,
+                            threadId: threadId,
+                        });
+
+                        return {
+                            content: [
+                                {
+                                    type: "text",
+                                    text: `Reply draft created successfully!\nDraft ID: ${draftResponse.data.id}\nTo: ${toRecipients.join(', ')}\nSubject: ${replySubject}`,
+                                },
+                            ],
+                        };
+                    } else {
+                        // Send the email
+                        const sendResponse = await gmail.users.messages.send({
+                            userId: 'me',
+                            requestBody: {
+                                raw: encodedMessage,
+                                threadId: threadId,
+                            },
+                        });
+
+                        logOperation('Email reply sent successfully', {
+                            messageId: sendResponse.data.id,
+                            originalMessageId: validatedArgs.messageId,
+                            threadId: threadId,
+                        });
+
+                        return {
+                            content: [
+                                {
+                                    type: "text",
+                                    text: `Reply sent successfully!\nMessage ID: ${sendResponse.data.id}\nTo: ${toRecipients.join(', ')}\nSubject: ${replySubject}`,
+                                },
+                            ],
+                        };
+                    }
                 }
 
                 default:
