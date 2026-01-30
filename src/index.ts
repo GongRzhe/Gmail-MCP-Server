@@ -26,6 +26,22 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_DIR = path.join(os.homedir(), '.gmail-mcp');
 const OAUTH_PATH = process.env.GMAIL_OAUTH_PATH || path.join(CONFIG_DIR, 'gcp-oauth.keys.json');
 const CREDENTIALS_PATH = process.env.GMAIL_CREDENTIALS_PATH || path.join(CONFIG_DIR, 'credentials.json');
+const DOWNLOADS_DIR = path.join(CONFIG_DIR, 'downloads');
+const LOG_PATH = path.join(CONFIG_DIR, 'operations.log');
+
+// Logging function for operational logs
+function logOperation(message: string, data?: any) {
+    const timestamp = new Date().toISOString();
+    const logEntry = data
+        ? `[${timestamp}] ${message}\n${JSON.stringify(data, null, 2)}\n`
+        : `[${timestamp}] ${message}\n`;
+
+    try {
+        fs.appendFileSync(LOG_PATH, logEntry);
+    } catch (error) {
+        console.error('Failed to write to log:', error);
+    }
+}
 
 // Type definitions for Gmail API responses
 interface GmailMessagePart {
@@ -95,9 +111,15 @@ function extractEmailContent(messagePart: GmailMessagePart): EmailContent {
 
 async function loadCredentials() {
     try {
-        // Create config directory if it doesn't exist
+        // Create config directory and downloads directory if they don't exist
         if (!process.env.GMAIL_OAUTH_PATH && !CREDENTIALS_PATH &&!fs.existsSync(CONFIG_DIR)) {
             fs.mkdirSync(CONFIG_DIR, { recursive: true });
+        }
+
+        // Ensure downloads directory exists
+        if (!fs.existsSync(DOWNLOADS_DIR)) {
+            fs.mkdirSync(DOWNLOADS_DIR, { recursive: true });
+            logOperation('Created downloads directory', { path: DOWNLOADS_DIR });
         }
 
         // Check for OAuth keys in current directory first, then in config directory
@@ -314,13 +336,40 @@ const DownloadAttachmentSchema = z.object({
     messageId: z.string().describe("ID of the email message containing the attachment"),
     attachmentId: z.string().describe("ID of the attachment to download"),
     filename: z.string().optional().describe("Filename to save the attachment as (if not provided, uses original filename)"),
-    savePath: z.string().optional().describe("Directory path to save the attachment (defaults to current directory)"),
+    savePath: z.string().optional().describe("Directory path to save the attachment (defaults to ~/.gmail-mcp/downloads)"),
 });
 
+const ForwardEmailSchema = z.object({
+    messageId: z.string().describe("ID of the email message to forward"),
+    to: z.array(z.string()).describe("List of recipient email addresses"),
+    cc: z.array(z.string()).optional().describe("List of CC recipients"),
+    bcc: z.array(z.string()).optional().describe("List of BCC recipients"),
+    additionalText: z.string().optional().describe("Optional text to add before the forwarded content"),
+});
+
+const ReplyEmailSchema = z.object({
+    messageId: z.string().describe("ID of the email message to reply to"),
+    body: z.string().describe("Your reply message text"),
+    to: z.array(z.string()).optional().describe("List of recipient email addresses (defaults to original sender)"),
+    cc: z.array(z.string()).optional().describe("List of CC recipients"),
+    bcc: z.array(z.string()).optional().describe("List of BCC recipients"),
+    replyAll: z.boolean().optional().describe("If true, replies to all original recipients (default: false)"),
+    draft: z.boolean().optional().describe("If true, creates a draft instead of sending (default: false)"),
+});
 
 // Main function
 async function main() {
     await loadCredentials();
+
+    // Log startup information
+    logOperation('Gmail MCP Server starting', {
+        configDir: CONFIG_DIR,
+        downloadsDir: DOWNLOADS_DIR,
+        logPath: LOG_PATH,
+        oauthPath: OAUTH_PATH,
+        credentialsPath: CREDENTIALS_PATH,
+        workingDirectory: process.cwd(),
+    });
 
     if (process.argv[2] === 'auth') {
         await authenticate();
@@ -330,6 +379,7 @@ async function main() {
 
     // Initialize Gmail API
     const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
+    logOperation('Gmail API initialized successfully');
 
     // Server implementation
     const server = new Server({
@@ -345,12 +395,12 @@ async function main() {
         tools: [
             {
                 name: "send_email",
-                description: "Sends a new email",
+                description: "Sends a new email. IMPORTANT: Do NOT use markdown formatting in the body parameter - it will show up as raw text in emails. Use plain text only.",
                 inputSchema: zodToJsonSchema(SendEmailSchema),
             },
             {
                 name: "draft_email",
-                description: "Draft a new email",
+                description: "Draft a new email. IMPORTANT: Do NOT use markdown formatting in the body parameter - it will show up as raw text in emails. Use plain text only.",
                 inputSchema: zodToJsonSchema(SendEmailSchema),
             },
             {
@@ -437,6 +487,16 @@ async function main() {
                 name: "download_attachment",
                 description: "Downloads an email attachment to a specified location",
                 inputSchema: zodToJsonSchema(DownloadAttachmentSchema),
+            },
+            {
+                name: "forward_email",
+                description: "Forwards an email to specified recipients with all attachments. IMPORTANT: Do NOT use markdown formatting in the additionalText parameter - it will show up as raw text in emails. Use plain text only.",
+                inputSchema: zodToJsonSchema(ForwardEmailSchema),
+            },
+            {
+                name: "reply_email",
+                description: "Replies to an email with the original message content included (supports both HTML and plain text). IMPORTANT: Do NOT use markdown formatting in the body parameter - it will show up as raw text in emails. Use plain text only.",
+                inputSchema: zodToJsonSchema(ReplyEmailSchema),
             },
         ],
     }))
@@ -1127,7 +1187,7 @@ async function main() {
                         const buffer = Buffer.from(data, 'base64url');
 
                         // Determine save path and filename
-                        const savePath = validatedArgs.savePath || process.cwd();
+                        const savePath = validatedArgs.savePath || DOWNLOADS_DIR;
                         let filename = validatedArgs.filename;
                         
                         if (!filename) {
@@ -1178,6 +1238,340 @@ async function main() {
                                 {
                                     type: "text",
                                     text: `Failed to download attachment: ${error.message}`,
+                                },
+                            ],
+                        };
+                    }
+                }
+
+                case "forward_email": {
+                    const validatedArgs = ForwardEmailSchema.parse(args);
+
+                    // Get the original email
+                    const originalMessage = await gmail.users.messages.get({
+                        userId: 'me',
+                        id: validatedArgs.messageId,
+                        format: 'full',
+                    });
+
+                    // Extract original email details
+                    const headers = originalMessage.data.payload?.headers || [];
+                    const getHeader = (name: string) => headers.find(h => h.name?.toLowerCase() === name.toLowerCase())?.value || '';
+
+                    const originalFrom = getHeader('From');
+                    const originalTo = getHeader('To');
+                    const originalSubject = getHeader('Subject');
+                    const originalDate = getHeader('Date');
+
+                    // Extract original content
+                    const originalContent = extractEmailContent(originalMessage.data.payload as GmailMessagePart);
+
+                    // Find and download all attachments
+                    interface AttachmentInfo {
+                        attachmentId: string;
+                        filename: string;
+                        mimeType: string;
+                    }
+                    const attachmentInfoList: AttachmentInfo[] = [];
+
+                    const findAttachments = (part: GmailMessagePart) => {
+                        if (part.body?.attachmentId && part.filename) {
+                            attachmentInfoList.push({
+                                attachmentId: part.body.attachmentId,
+                                filename: part.filename,
+                                mimeType: part.mimeType || 'application/octet-stream',
+                            });
+                        }
+                        if (part.parts) {
+                            for (const subpart of part.parts) {
+                                findAttachments(subpart);
+                            }
+                        }
+                    };
+                    findAttachments(originalMessage.data.payload as GmailMessagePart);
+
+                    logOperation('Found attachments in original email', {
+                        count: attachmentInfoList.length,
+                        attachments: attachmentInfoList.map(a => a.filename),
+                    });
+
+                    // Download all attachments
+                    const downloadedAttachments: { filename: string; content: Buffer; contentType: string }[] = [];
+                    for (const attachmentInfo of attachmentInfoList) {
+                        try {
+                            const attachmentResponse = await gmail.users.messages.attachments.get({
+                                userId: 'me',
+                                messageId: validatedArgs.messageId,
+                                id: attachmentInfo.attachmentId,
+                            });
+
+                            if (attachmentResponse.data.data) {
+                                const buffer = Buffer.from(attachmentResponse.data.data, 'base64url');
+                                downloadedAttachments.push({
+                                    filename: attachmentInfo.filename,
+                                    content: buffer,
+                                    contentType: attachmentInfo.mimeType,
+                                });
+                                logOperation('Downloaded attachment', {
+                                    filename: attachmentInfo.filename,
+                                    size: buffer.length,
+                                });
+                            }
+                        } catch (error: any) {
+                            logOperation('Failed to download attachment', {
+                                filename: attachmentInfo.filename,
+                                error: error.message,
+                            });
+                        }
+                    }
+
+                    // Create the forwarded subject
+                    const forwardedSubject = originalSubject.startsWith('Fwd:') || originalSubject.startsWith('FW:')
+                        ? originalSubject
+                        : `Fwd: ${originalSubject}`;
+
+                    // Build forward header
+                    const textForwardHeader = `---------- Forwarded message ----------\nFrom: ${originalFrom}\nDate: ${originalDate}\nSubject: ${originalSubject}\nTo: ${originalTo}\n\n`;
+                    const htmlForwardHeader = `<div style="padding: 10px 0; border-bottom: 1px solid #ccc; margin-bottom: 10px;">
+                        <b>---------- Forwarded message ----------</b><br>
+                        <b>From:</b> ${originalFrom}<br>
+                        <b>Date:</b> ${originalDate}<br>
+                        <b>Subject:</b> ${originalSubject}<br>
+                        <b>To:</b> ${originalTo}
+                    </div>`;
+
+                    // Construct text and HTML versions
+                    let textBody = '';
+                    let htmlBody = '';
+
+                    if (validatedArgs.additionalText) {
+                        textBody = validatedArgs.additionalText + '\n\n' + textForwardHeader + (originalContent.text || '');
+                        htmlBody = `<div>${validatedArgs.additionalText.replace(/\n/g, '<br>')}</div><br>${htmlForwardHeader}${originalContent.html || originalContent.text?.replace(/\n/g, '<br>') || ''}`;
+                    } else {
+                        textBody = textForwardHeader + (originalContent.text || '');
+                        htmlBody = htmlForwardHeader + (originalContent.html || originalContent.text?.replace(/\n/g, '<br>') || '');
+                    }
+
+                    // Use nodemailer to create properly formatted MIME message
+                    const nodemailer = await import('nodemailer');
+                    const transporter = nodemailer.default.createTransport({
+                        streamTransport: true,
+                        newline: 'unix',
+                        buffer: true
+                    });
+
+                    // Prepare nodemailer attachments
+                    const nodemailerAttachments = downloadedAttachments.map(att => ({
+                        filename: att.filename,
+                        content: att.content,
+                        contentType: att.contentType,
+                    }));
+
+                    const mailOptions = {
+                        from: 'me',
+                        to: validatedArgs.to.join(', '),
+                        cc: validatedArgs.cc?.join(', '),
+                        bcc: validatedArgs.bcc?.join(', '),
+                        subject: forwardedSubject,
+                        text: textBody,
+                        html: htmlBody,
+                        attachments: nodemailerAttachments,
+                    };
+
+                    const info = await transporter.sendMail(mailOptions);
+                    const rawMessage = info.message.toString();
+
+                    const encodedMessage = Buffer.from(rawMessage).toString('base64')
+                        .replace(/\+/g, '-')
+                        .replace(/\//g, '_')
+                        .replace(/=+$/, '');
+
+                    const sendResponse = await gmail.users.messages.send({
+                        userId: 'me',
+                        requestBody: {
+                            raw: encodedMessage,
+                        },
+                    });
+
+                    // Build attachment summary for response
+                    const attachmentSummary = downloadedAttachments.length > 0
+                        ? `\nAttachments (${downloadedAttachments.length}): ${downloadedAttachments.map(a => a.filename).join(', ')}`
+                        : '';
+
+                    logOperation('Email forwarded successfully', {
+                        messageId: sendResponse.data.id,
+                        originalMessageId: validatedArgs.messageId,
+                        attachmentCount: downloadedAttachments.length,
+                    });
+
+                    return {
+                        content: [
+                            {
+                                type: "text",
+                                text: `Email forwarded successfully!\nMessage ID: ${sendResponse.data.id}\nTo: ${validatedArgs.to.join(', ')}\nSubject: ${forwardedSubject}${attachmentSummary}`,
+                            },
+                        ],
+                    };
+                }
+
+                case "reply_email": {
+                    const validatedArgs = ReplyEmailSchema.parse(args);
+
+                    // Get the original email
+                    const originalMessage = await gmail.users.messages.get({
+                        userId: 'me',
+                        id: validatedArgs.messageId,
+                        format: 'full',
+                    });
+
+                    // Extract original email details
+                    const headers = originalMessage.data.payload?.headers || [];
+                    const getHeader = (name: string) => headers.find(h => h.name?.toLowerCase() === name.toLowerCase())?.value || '';
+
+                    const originalFrom = getHeader('From');
+                    const originalTo = getHeader('To');
+                    const originalCc = getHeader('Cc');
+                    const originalSubject = getHeader('Subject');
+                    const originalDate = getHeader('Date');
+                    const originalMessageId = getHeader('Message-ID');
+                    const threadId = originalMessage.data.threadId || '';
+
+                    // Extract original content
+                    const originalContent = extractEmailContent(originalMessage.data.payload as GmailMessagePart);
+
+                    // Determine recipients
+                    let toRecipients: string[];
+                    let ccRecipients: string[] = [];
+
+                    if (validatedArgs.to) {
+                        // User explicitly specified recipients
+                        toRecipients = validatedArgs.to;
+                    } else if (validatedArgs.replyAll) {
+                        // Reply All: include original sender and all recipients
+                        toRecipients = [originalFrom];
+                        // Parse original To and Cc to add them to cc list
+                        const parseEmailList = (emailStr: string): string[] => {
+                            if (!emailStr) return [];
+                            return emailStr.split(',').map(e => e.trim()).filter(e => e);
+                        };
+                        ccRecipients = [...parseEmailList(originalTo), ...parseEmailList(originalCc)];
+                    } else {
+                        // Simple reply: just to the original sender
+                        toRecipients = [originalFrom];
+                    }
+
+                    // Merge with user-specified cc/bcc
+                    if (validatedArgs.cc) {
+                        ccRecipients = [...ccRecipients, ...validatedArgs.cc];
+                    }
+                    const bccRecipients = validatedArgs.bcc || [];
+
+                    // Create the reply subject
+                    const replySubject = originalSubject.startsWith('Re:') || originalSubject.startsWith('RE:')
+                        ? originalSubject
+                        : `Re: ${originalSubject}`;
+
+                    // Build reply header with "On [date], [sender] wrote:"
+                    const textReplyHeader = `\n\nOn ${originalDate}, ${originalFrom} wrote:\n> `;
+                    const htmlReplyHeader = `<br><br><div style="margin-top: 10px; padding-top: 10px; border-top: 1px solid #ccc;">
+                        <p>On ${originalDate}, ${originalFrom} wrote:</p>
+                        <blockquote style="margin: 0 0 0 10px; padding-left: 10px; border-left: 2px solid #ccc;">`;
+
+                    // Construct text and HTML versions
+                    let textBody = validatedArgs.body;
+                    let htmlBody = validatedArgs.body.replace(/\n/g, '<br>');
+
+                    // Add original content with proper formatting
+                    if (originalContent.text) {
+                        // For plain text, add > prefix to each line
+                        const quotedText = originalContent.text.split('\n').map(line => `> ${line}`).join('\n');
+                        textBody += textReplyHeader + quotedText.substring(2); // Remove first "> "
+                    }
+
+                    if (originalContent.html) {
+                        htmlBody += htmlReplyHeader + originalContent.html + '</blockquote></div>';
+                    } else if (originalContent.text) {
+                        // Fallback: convert plain text to HTML
+                        const htmlFromText = originalContent.text.replace(/\n/g, '<br>');
+                        htmlBody += htmlReplyHeader + htmlFromText + '</blockquote></div>';
+                    }
+
+                    // Use nodemailer to create properly formatted MIME message
+                    const nodemailer = await import('nodemailer');
+                    const transporter = nodemailer.default.createTransport({
+                        streamTransport: true,
+                        newline: 'unix',
+                        buffer: true
+                    });
+
+                    const mailOptions = {
+                        from: 'me',
+                        to: toRecipients.join(', '),
+                        cc: ccRecipients.length > 0 ? ccRecipients.join(', ') : undefined,
+                        bcc: bccRecipients.length > 0 ? bccRecipients.join(', ') : undefined,
+                        subject: replySubject,
+                        text: textBody,
+                        html: htmlBody,
+                        inReplyTo: originalMessageId,
+                        references: originalMessageId,
+                    };
+
+                    const info = await transporter.sendMail(mailOptions);
+                    const rawMessage = info.message.toString();
+
+                    const encodedMessage = Buffer.from(rawMessage).toString('base64')
+                        .replace(/\+/g, '-')
+                        .replace(/\//g, '_')
+                        .replace(/=+$/, '');
+
+                    if (validatedArgs.draft) {
+                        // Create draft instead of sending
+                        const draftResponse = await gmail.users.drafts.create({
+                            userId: 'me',
+                            requestBody: {
+                                message: {
+                                    raw: encodedMessage,
+                                    threadId: threadId,
+                                },
+                            },
+                        });
+
+                        logOperation('Email reply draft created successfully', {
+                            draftId: draftResponse.data.id,
+                            messageId: draftResponse.data.message?.id,
+                            originalMessageId: validatedArgs.messageId,
+                            threadId: threadId,
+                        });
+
+                        return {
+                            content: [
+                                {
+                                    type: "text",
+                                    text: `Reply draft created successfully!\nDraft ID: ${draftResponse.data.id}\nTo: ${toRecipients.join(', ')}\nSubject: ${replySubject}`,
+                                },
+                            ],
+                        };
+                    } else {
+                        // Send the email
+                        const sendResponse = await gmail.users.messages.send({
+                            userId: 'me',
+                            requestBody: {
+                                raw: encodedMessage,
+                                threadId: threadId,
+                            },
+                        });
+
+                        logOperation('Email reply sent successfully', {
+                            messageId: sendResponse.data.id,
+                            originalMessageId: validatedArgs.messageId,
+                            threadId: threadId,
+                        });
+
+                        return {
+                            content: [
+                                {
+                                    type: "text",
+                                    text: `Reply sent successfully!\nMessage ID: ${sendResponse.data.id}\nTo: ${toRecipients.join(', ')}\nSubject: ${replySubject}`,
                                 },
                             ],
                         };
