@@ -19,6 +19,7 @@ import os from 'os';
 import {createEmailMessage, createEmailWithNodemailer} from "./utl.js";
 import { createLabel, updateLabel, deleteLabel, listLabels, findLabelByName, getOrCreateLabel, GmailLabel } from "./label-manager.js";
 import { createFilter, listFilters, getFilter, deleteFilter, filterTemplates, GmailFilterCriteria, GmailFilterAction } from "./filter-manager.js";
+import { convert as htmlToText } from 'html-to-text';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -669,13 +670,23 @@ async function main() {
                     // Extract email content using the recursive function
                     const { text, html } = extractEmailContent(response.data.payload as GmailMessagePart || {});
 
-                    // Use plain text content if available, otherwise use HTML content
-                    // (optionally, you could implement HTML-to-text conversion here)
-                    let body = text || html || '';
+                    // Use plain text content if available, otherwise convert HTML to text
+                    let body = text || '';
+                    let contentTypeNote = '';
 
-                    // If we only have HTML content, add a note for the user
-                    const contentTypeNote = !text && html ?
-                        '[Note: This email is HTML-formatted. Plain text version not available.]\n\n' : '';
+                    if (!text && html) {
+                        // Convert HTML to readable plain text
+                        body = htmlToText(html, {
+                            wordwrap: 130,
+                            selectors: [
+                                { selector: 'a', options: { ignoreHref: true } },
+                                { selector: 'img', format: 'skip' },
+                                { selector: 'style', format: 'skip' },
+                                { selector: 'script', format: 'skip' }
+                            ]
+                        });
+                        contentTypeNote = '[Note: This email was HTML-formatted and has been converted to plain text.]\n\n';
+                    }
 
                     // Get attachment information
                     const attachments: EmailAttachment[] = [];
@@ -1251,6 +1262,19 @@ async function main() {
 
                     // Extract original content
                     const originalContent = extractEmailContent(originalMessage.data.payload as GmailMessagePart);
+
+                    // Convert HTML to text if no plain text version exists
+                    if (!originalContent.text && originalContent.html) {
+                        originalContent.text = htmlToText(originalContent.html, {
+                            wordwrap: 130,
+                            selectors: [
+                                { selector: 'a', options: { ignoreHref: true } },
+                                { selector: 'img', format: 'skip' },
+                                { selector: 'style', format: 'skip' },
+                                { selector: 'script', format: 'skip' }
+                            ]
+                        });
+                    }
 
                     // Find and download all attachments
                     interface AttachmentInfo {
