@@ -623,13 +623,24 @@ async function main() {
                     // Extract email content using the recursive function
                     const { text, html } = extractEmailContent(response.data.payload as GmailMessagePart || {});
 
-                    // Use plain text content if available, otherwise use HTML content
-                    // (optionally, you could implement HTML-to-text conversion here)
-                    let body = text || html || '';
+                    // Detect if plain text is just a placeholder for HTML content
+                    // Many email clients send multipart/alternative with a fallback text like
+                    // "See HTML version" or "View this email in your browser"
+                    const isPlaceholder = text && (
+                        text.toLowerCase().includes('see html version') ||
+                        text.toLowerCase().includes('html-only') ||
+                        text.toLowerCase().includes('view this email in your browser') ||
+                        // Heuristic: if text is very short compared to HTML, it's likely a placeholder
+                        (html && text.trim().length > 0 && text.length < html.length * 0.3)
+                    );
 
-                    // If we only have HTML content, add a note for the user
-                    const contentTypeNote = !text && html ?
-                        '[Note: This email is HTML-formatted. Plain text version not available.]\n\n' : '';
+                    // Prefer HTML content when text is a placeholder or empty
+                    let body = (!text || isPlaceholder) ? (html || '') : text;
+
+                    // If we're showing HTML content (either because text is empty or placeholder),
+                    // add a note for the user
+                    const contentTypeNote = (!text || isPlaceholder) && html ?
+                        '[Note: This email is HTML-formatted. Showing HTML content.]\n\n' : '';
 
                     // Get attachment information
                     const attachments: EmailAttachment[] = [];

@@ -11,6 +11,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "auth": "node dist/index.js auth",
+    "test": "node --experimental-vm-modules --loader ts-node/esm src/__tests__/extractEmailContent.test.ts",
     "prepare": "npm run build",
     "prepublishOnly": "npm run build"
   },
