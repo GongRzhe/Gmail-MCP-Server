@@ -137,7 +137,8 @@ export async function createEmailWithNodemailer(validatedArgs: any): Promise<str
         html: validatedArgs.htmlBody,
         attachments: attachments,
         inReplyTo: validatedArgs.inReplyTo,
-        references: validatedArgs.inReplyTo
+        references: validatedArgs.inReplyTo,
+        textEncoding: 'quoted-printable' as const, // Prevent hard line breaks at 76 chars
     };
 
     // Generate the raw message
