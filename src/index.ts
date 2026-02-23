@@ -445,8 +445,36 @@ async function main() {
         const { name, arguments: args } = request.params;
 
         async function handleEmailAction(action: "send" | "draft", validatedArgs: any) {
+            // Resolve Gmail API message ID to RFC 2822 Message-ID header.
+            // Gmail requires proper Message-ID in In-Reply-To/References for threading.
+            if (validatedArgs.inReplyTo) {
+                try {
+                    const replyToMsg = await gmail.users.messages.get({
+                        userId: 'me',
+                        id: validatedArgs.inReplyTo,
+                        format: 'metadata',
+                        metadataHeaders: ['Message-ID', 'References'],
+                    });
+                    const headers = replyToMsg.data.payload?.headers || [];
+                    const messageIdHeader = headers.find(
+                        (h: any) => h.name?.toLowerCase() === 'message-id'
+                    )?.value;
+                    if (messageIdHeader) {
+                        const prevReferences = headers.find(
+                            (h: any) => h.name?.toLowerCase() === 'references'
+                        )?.value || '';
+                        validatedArgs._resolvedReferences = prevReferences
+                            ? `${prevReferences} ${messageIdHeader}`
+                            : messageIdHeader;
+                        validatedArgs.inReplyTo = messageIdHeader;
+                    }
+                } catch (e) {
+                    // If fetch fails, inReplyTo might already be a Message-ID — continue as-is
+                }
+            }
+
             let message: string;
-            
+
             try {
                 // Check if we have attachments
                 if (validatedArgs.attachments && validatedArgs.attachments.length > 0) {
